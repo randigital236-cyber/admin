@@ -1,5 +1,12 @@
 /* ============================================================
-   RND REWARDS — ADMIN PANEL (UID-Based Admin Verification)
+   RND REWARDS — ADMIN PANEL v2 (UID-Based Admin Verification)
+   ============================================================
+   v2:
+   ✅ Page refresh par dobara login nahi maangta (Firebase session ka wait)
+   ✅ Approve / Reject ek hi baar hota hai (double click se double refund nahi)
+   ✅ Refund atomic (increment) + user ki apni withdrawal history me bhi status update
+   ✅ HTML escaping (wallet address / naam se panel par code nahi chal sakta)
+   ✅ "Setup" button: naye Database Rules ke liye index banata hai
    ============================================================
    
    Admin identification:
@@ -15,10 +22,11 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebas
 import {
     getAuth,
     signInWithEmailAndPassword,
-    signOut
+    signOut,
+    onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
 import {
-    getDatabase, ref, get, update
+    getDatabase, ref, get, update, runTransaction, increment
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
 
 /* ---------- FIREBASE CONFIG ---------- */
@@ -53,7 +61,7 @@ let isAdminAuthenticated = false;
    HELPERS
    ============================================================ */
 const formatRND = (n, dp = 2) =>
-    (Number(n) || 0).toLocaleString(undefined, {
+    (Number(n) || 0).toLocaleString('en-US', {
         minimumFractionDigits: dp,
         maximumFractionDigits: dp
     });
@@ -69,11 +77,12 @@ const formatDate = (ms) => {
 };
 
 function escapeHtml(text) {
-    if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    if (text === null || text === undefined) return '';
+    return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+
+/* onclick ke andar jaane wali id sirf safe akshar */
+const safeId = (v) => String(v || '').replace(/[^A-Za-z0-9_-]/g, '');
 
 function shortenAddress(addr) {
     if (!addr || addr.length < 12) return addr || '—';
@@ -214,7 +223,20 @@ async function handleLogin(e) {
 /* ============================================================
    SESSION CHECK
    ============================================================ */
+/* Firebase page load par session thodi der me restore karta hai — uska wait */
+function waitForAuth() {
+    return new Promise((resolve) => {
+        const unsub = onAuthStateChanged(auth, (user) => { unsub(); resolve(user); });
+    });
+}
+
 async function checkExistingSession() {
+    const user = await waitForAuth();
+    if (user && user.uid === ADMIN_UID) {
+        /* Firebase session valid hai to dobara login nahi */
+        sessionStorage.setItem('rnd_admin_session', JSON.stringify({ uid: user.uid, email: user.email, ts: Date.now() }));
+        return true;
+    }
     const session = sessionStorage.getItem('rnd_admin_session');
     if (!session) return false;
 
@@ -270,8 +292,7 @@ async function loadAllData() {
     try {
         showToast('🔄 Loading data...', 'info');
 
-        await loadUsers();
-        await loadWithdrawals();
+        await Promise.all([loadUsers(), loadWithdrawals()]);
         loadStakes();
         renderAll();
 
@@ -435,7 +456,7 @@ function renderRecentWithdrawals() {
             <td><strong>${escapeHtml(user.name || 'N/A')}</strong><br>
                 <span style="font-size:11px;color:#7c7c8a;">${escapeHtml(user.email || '')}</span>
             </td>
-            <td class="cell-value-gold">${w.amount} RND</td>
+            <td class="cell-value-gold">${formatRND(w.amount)} RND</td>
             <td class="mono">${escapeHtml(shortenAddress(w.walletAddress))}</td>
             <td>${getStatusBadge(w.status)}</td>
             <td>${formatDate(w.createdAt || w.date)}</td>
@@ -556,17 +577,17 @@ function renderUsers() {
             <td>${tasksStatus}</td>
             <td>${getStatusBadge(u.status || 'active')}</td>
             <td>
-                <button class="icon-btn info" onclick="viewUserDetails('${u.uid}')" title="View Details">
+                <button class="icon-btn info" onclick="viewUserDetails('${safeId(u.uid)}')" title="View Details">
                     <i class="fas fa-eye"></i>
                 </button>
-                <button class="icon-btn" onclick="copyUserData('${u.uid}')" title="Copy Data">
+                <button class="icon-btn" onclick="copyUserData('${safeId(u.uid)}')" title="Copy Data">
                     <i class="fas fa-copy"></i>
                 </button>
                 ${!isAdminUser ? (u.status === 'blocked'
-                    ? `<button class="icon-btn success" onclick="toggleUserStatus('${u.uid}', 'active')" title="Unblock">
+                    ? `<button class="icon-btn success" onclick="toggleUserStatus('${safeId(u.uid)}', 'active')" title="Unblock">
                         <i class="fas fa-unlock"></i>
                        </button>`
-                    : `<button class="icon-btn danger" onclick="toggleUserStatus('${u.uid}', 'blocked')" title="Block">
+                    : `<button class="icon-btn danger" onclick="toggleUserStatus('${safeId(u.uid)}', 'blocked')" title="Block">
                         <i class="fas fa-ban"></i>
                        </button>`
                 ) : '<span style="font-size:11px;color:#a78bfa;font-weight:700;">—</span>'}
@@ -634,21 +655,21 @@ function renderWithdrawals() {
                 <strong>${escapeHtml(user.name || 'N/A')}</strong><br>
                 <span style="font-size:11px;color:#7c7c8a;">${escapeHtml(user.email || '')}</span>
             </td>
-            <td class="cell-value-gold">${w.amount} RND</td>
-            <td class="mono" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(w.walletAddress || '')}">
+            <td class="cell-value-gold">${formatRND(w.amount)} RND</td>
+            <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(w.walletAddress || '')}">
                 ${escapeHtml(w.walletAddress || '—')}
             </td>
             <td>${getStatusBadge(w.status)}</td>
             <td>${formatDate(w.createdAt || w.date)}</td>
             <td>
-                <button class="icon-btn" onclick="copyAddress('${escapeHtml(w.walletAddress || '')}')" title="Copy Address">
+                <button class="icon-btn" onclick="copyWithdrawalAddress('${safeId(w.id)}')" title="Copy Address">
                     <i class="fas fa-copy"></i>
                 </button>
                 ${canAct ? `
-                    <button class="icon-btn success" onclick="approveWithdrawal('${w.id}')" title="Approve">
+                    <button class="icon-btn success" onclick="approveWithdrawal('${safeId(w.id)}')" title="Approve">
                         <i class="fas fa-check"></i>
                     </button>
-                    <button class="icon-btn danger" onclick="rejectWithdrawal('${w.id}')" title="Reject">
+                    <button class="icon-btn danger" onclick="rejectWithdrawal('${safeId(w.id)}')" title="Reject">
                         <i class="fas fa-times"></i>
                     </button>
                 ` : ''}
@@ -716,7 +737,7 @@ function renderTransactions() {
                 <span style="font-size:11px;color:#7c7c8a;">${escapeHtml(user.email || '')}</span>
             </td>
             <td>Withdrawal</td>
-            <td class="cell-value-gold">${w.amount} RND</td>
+            <td class="cell-value-gold">${formatRND(w.amount)} RND</td>
             <td class="mono">${escapeHtml(shortenAddress(w.walletAddress))}</td>
             <td>${getStatusBadge(w.status)}</td>
             <td>${formatDate(w.createdAt || w.date)}</td>
@@ -917,6 +938,11 @@ window.copyAddress = async function (addr) {
     showToast(ok ? '✅ Address copied!' : '❌ Copy failed', ok ? 'success' : 'error');
 };
 
+window.copyWithdrawalAddress = async function (wid) {
+    const w = allWithdrawals[wid];
+    if (w && w.walletAddress) await window.copyAddress(w.walletAddress);
+};
+
 window.copyAllPendingAddresses = async function () {
     const pending = Object.values(allWithdrawals)
         .filter(w => w.status === 'pending')
@@ -944,15 +970,15 @@ window.approveWithdrawal = function (wid) {
         <h3><i class="fas fa-check-circle" style="color:#34d399;"></i> Approve Withdrawal</h3>
         <div class="modal-row"><span class="ml">User</span><span class="mv">${escapeHtml(user.name || 'N/A')}</span></div>
         <div class="modal-row"><span class="ml">Email</span><span class="mv">${escapeHtml(user.email || 'N/A')}</span></div>
-        <div class="modal-row"><span class="ml">Amount</span><span class="mv gold">${w.amount} RND</span></div>
-        <div class="modal-row"><span class="ml">Wallet Address</span><span class="mv mono">${escapeHtml(w.walletAddress)}</span></div>
+        <div class="modal-row"><span class="ml">Amount</span><span class="mv gold">${formatRND(w.amount)} RND</span></div>
+        <div class="modal-row"><span class="ml">Wallet Address</span><span class="mv mono" style="word-break:break-all">${escapeHtml(w.walletAddress)}</span></div>
 
         <div class="modal-label">Optional: TX Hash (BEP-20)</div>
         <input type="text" class="modal-input" id="approveTxHash" placeholder="0x... (optional)">
 
         <div class="modal-actions">
             <button class="modal-btn modal-cancel" onclick="closeAdminModal()">Cancel</button>
-            <button class="modal-btn modal-confirm" onclick="confirmApproveWithdrawal('${wid}')">Approve</button>
+            <button class="modal-btn modal-confirm" id="modalActionBtn" onclick="confirmApproveWithdrawal('${safeId(wid)}')">Approve</button>
         </div>
     `;
 
@@ -960,29 +986,61 @@ window.approveWithdrawal = function (wid) {
     document.getElementById('adminModal').classList.add('show');
 };
 
+/* Status sirf "pending" se badle — do baar click se do baar action nahi */
+async function changeWithdrawalStatus(wid, newStatus, extra) {
+    const result = await runTransaction(ref(db, `withdrawals/${wid}`), (cur) => {
+        if (!cur) return cur;
+        if (cur.status !== 'pending') return;   // abort
+        return { ...cur, status: newStatus, ...extra };
+    });
+    return result;
+}
+
+/* User ki apni history me bhi status (dashboard/withdraw page par sahi dikhe) */
+async function syncUserRequest(w, fields) {
+    if (!w || !w.uid || !w.requestId) return;
+    try {
+        const path = `users/${w.uid}/withdrawalRequests/${w.requestId}`;
+        const snap = await get(ref(db, path));
+        if (snap.exists()) await update(ref(db, path), fields);
+    } catch (e) { console.warn('User request sync failed:', e); }
+}
+
+function setModalBusy(text) {
+    const b = document.getElementById('modalActionBtn');
+    if (b) { b.disabled = true; b.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${text}`; }
+}
+
 window.confirmApproveWithdrawal = async function (wid) {
     const w = allWithdrawals[wid];
     if (!w) return;
 
     const txHash = document.getElementById('approveTxHash')?.value.trim() || '';
+    if (txHash && !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+        showToast('⚠️ TX hash galat lag raha hai (0x + 64 akshar)', 'error');
+        return;
+    }
+    setModalBusy('Approving...');
 
     try {
-        await update(ref(db, `withdrawals/${wid}`), {
-            status: 'completed',
-            completedAt: Date.now(),
-            txHash: txHash || null
-        });
+        const now = Date.now();
+        const res = await changeWithdrawalStatus(wid, 'completed', { completedAt: now, txHash: txHash || null });
+        if (!res.committed) {
+            closeAdminModal();
+            showToast('⚠️ Ye withdrawal pehle hi process ho chuka hai', 'info');
+            await loadAllData();
+            return;
+        }
+        await syncUserRequest(w, { status: 'completed', completedAt: now, txHash: txHash || null });
 
-        allWithdrawals[wid].status = 'completed';
-        allWithdrawals[wid].completedAt = Date.now();
-        if (txHash) allWithdrawals[wid].txHash = txHash;
-
+        allWithdrawals[wid] = res.snapshot.val();
         closeAdminModal();
         renderAll();
         showToast('✅ Withdrawal approved!', 'success');
     } catch (e) {
         console.error(e);
-        showToast('❌ Failed to approve', 'error');
+        showToast('❌ Failed to approve: ' + (e.code || e.message), 'error');
+        closeAdminModal();
     }
 };
 
@@ -994,18 +1052,18 @@ window.rejectWithdrawal = function (wid) {
     const html = `
         <h3><i class="fas fa-times-circle" style="color:#f87171;"></i> Reject Withdrawal</h3>
         <div class="modal-row"><span class="ml">User</span><span class="mv">${escapeHtml(user.name || 'N/A')}</span></div>
-        <div class="modal-row"><span class="ml">Amount</span><span class="mv gold">${w.amount} RND</span></div>
+        <div class="modal-row"><span class="ml">Amount</span><span class="mv gold">${formatRND(w.amount)} RND</span></div>
 
         <div class="modal-label">Reason for rejection</div>
         <input type="text" class="modal-input" id="rejectReason" placeholder="e.g. Invalid wallet address" value="Invalid wallet address">
 
         <div style="font-size:12px;color:#fde68a;background:rgba(250,204,21,0.1);border:1px solid rgba(250,204,21,0.3);border-radius:12px;padding:10px 14px;margin-top:14px;">
-            ⚠️ The ${w.amount} RND will be refunded to the user's Release Wallet.
+            ⚠️ The ${formatRND(w.amount)} RND will be refunded to the user's Release Wallet.
         </div>
 
         <div class="modal-actions">
             <button class="modal-btn modal-cancel" onclick="closeAdminModal()">Cancel</button>
-            <button class="modal-btn modal-confirm danger" onclick="confirmRejectWithdrawal('${wid}')">Reject & Refund</button>
+            <button class="modal-btn modal-confirm danger" id="modalActionBtn" onclick="confirmRejectWithdrawal('${safeId(wid)}')">Reject & Refund</button>
         </div>
     `;
 
@@ -1018,28 +1076,28 @@ window.confirmRejectWithdrawal = async function (wid) {
     if (!w) return;
 
     const reason = document.getElementById('rejectReason')?.value.trim() || 'No reason provided';
+    setModalBusy('Rejecting...');
 
     try {
-        await update(ref(db, `withdrawals/${wid}`), {
-            status: 'rejected',
-            rejectReason: reason,
-            rejectedAt: Date.now()
+        const now = Date.now();
+        const res = await changeWithdrawalStatus(wid, 'rejected', { rejectReason: reason, rejectedAt: now });
+        if (!res.committed) {
+            closeAdminModal();
+            showToast('⚠️ Ye withdrawal pehle hi process ho chuka hai — refund dobara nahi kiya', 'info');
+            await loadAllData();
+            return;
+        }
+
+        /* Refund — server par jodta hai (atomic) */
+        const amount = Number(w.amount) || 0;
+        await update(ref(db), {
+            [`users/${w.uid}/releaseWallet`]: increment(amount)
         });
+        await syncUserRequest(w, { status: 'rejected', rejectReason: reason, rejectedAt: now });
 
-        const userRef = ref(db, `users/${w.uid}`);
-        const userSnap = await get(userRef);
-        const userData = userSnap.val() || {};
-        const currentRelease = Number(userData.releaseWallet) || 0;
-        const refunded = currentRelease + Number(w.amount);
-
-        await update(userRef, {
-            releaseWallet: Math.round(refunded * 1e8) / 1e8
-        });
-
-        allWithdrawals[wid].status = 'rejected';
-        allWithdrawals[wid].rejectReason = reason;
+        allWithdrawals[wid] = res.snapshot.val();
         if (allUsers[w.uid]) {
-            allUsers[w.uid].releaseWallet = refunded;
+            allUsers[w.uid].releaseWallet = (Number(allUsers[w.uid].releaseWallet) || 0) + amount;
         }
 
         closeAdminModal();
@@ -1047,7 +1105,59 @@ window.confirmRejectWithdrawal = async function (wid) {
         showToast('❌ Withdrawal rejected & refunded', 'success');
     } catch (e) {
         console.error(e);
-        showToast('❌ Failed to reject', 'error');
+        showToast('❌ Failed to reject: ' + (e.code || e.message), 'error');
+        closeAdminModal();
+    }
+};
+
+/* ============================================================
+   SETUP — naye Database Rules ke liye index
+   - referralCodes/{CODE} = uid   (purane users ke referral link chalein)
+   - usedAddresses/{0x..} = uid   (ek address sirf ek baar)
+   Rules publish karne se pehle ya baad — kabhi bhi, jitni baar chahein chala sakte hain.
+   ============================================================ */
+window.runSetup = async function () {
+    if (!confirm('Referral codes aur used wallet addresses ka index banayein?\n(Purana data nahi badlega, sirf naya index judega.)')) return;
+    const btn = document.getElementById('setupBtn');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Setup...'; }
+    try {
+        await loadUsers();
+        await loadWithdrawals();
+        const [codesSnap, addrSnap] = await Promise.all([
+            get(ref(db, 'referralCodes')).catch(() => null),
+            get(ref(db, 'usedAddresses')).catch(() => null)
+        ]);
+        const codes = (codesSnap && codesSnap.val()) || {};
+        const addrs = (addrSnap && addrSnap.val()) || {};
+        const updates = {};
+        let nCodes = 0, nAddr = 0, conflicts = 0;
+
+        for (const uid in allUsers) {
+            const code = String(allUsers[uid]?.referralCode || '').trim().toUpperCase();
+            if (!code || !/^[A-Z0-9_-]+$/.test(code)) continue;
+            if (!codes[code]) { updates[`referralCodes/${code}`] = uid; codes[code] = uid; nCodes++; }
+            else if (codes[code] !== uid) conflicts++;
+        }
+        const byTime = Object.values(allWithdrawals).filter(Boolean)
+            .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+        for (const w of byTime) {
+            const a = String(w.walletAddress || '').trim().toLowerCase();
+            if (!/^0x[0-9a-f]{40}$/.test(a) || !w.uid) continue;
+            if (!addrs[a]) { updates[`usedAddresses/${a}`] = w.uid; addrs[a] = w.uid; nAddr++; }
+        }
+
+        const keys = Object.keys(updates);
+        for (let i = 0; i < keys.length; i += 400) {
+            const part = {};
+            keys.slice(i, i + 400).forEach(k => { part[k] = updates[k]; });
+            await update(ref(db), part);
+        }
+        showToast(`✅ Setup done: ${nCodes} referral codes, ${nAddr} addresses${conflicts ? ` (${conflicts} duplicate codes)` : ''}`, 'success');
+    } catch (e) {
+        console.error('Setup error:', e);
+        showToast('❌ Setup failed: ' + (e.code || e.message), 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-screwdriver-wrench"></i> Setup'; }
     }
 };
 
